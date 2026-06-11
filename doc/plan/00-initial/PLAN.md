@@ -160,6 +160,7 @@ message FileEvent {
   string path = 5;
   string old_path = 6;           // EVENT_KIND_MOVE only
   StatInfo stat = 7;             // best effort; absent for DELETE
+  bool is_dir = 8;               // from FAN_ONDIR; subtree-prune hint for DELETE/MOVE
 }
 
 enum GapKind {
@@ -454,6 +455,9 @@ pkg/overwatch/config.go        # Config/DefaultConfig/fileConfig/EnvLoader/LoadC
 pkg/overwatch/scan/            # scan engine (walker, budget, cache)
 pkg/overwatch/cli/             # jsonl writers, presentation
 e2e/overwatch/                 # privileged end-to-end tests (like cmdman/e2e)
+e2e/vm/                        # KVM test-fixture VM (vm.sh up/provision/ssh/down):
+                               #   Ubuntu cloud image + real ext4/XFS/ZFS mounts
+                               #   for privileged verification; see its README
 doc/plan/00-initial/PLAN.md    # this file
 ```
 
@@ -498,7 +502,14 @@ doc/plan/00-initial/PLAN.md    # this file
   - Scan: synthetic tree (incl. one 100 k+-entry dir), assert complete
     coverage vs ground truth, resume-from-cursor correctness, two concurrent
     scans observing global rate ceiling (wall-clock based assertion).
-  - WSL2 (kernel 6.6) is sufficient for ext4/XFS local runs.
+  - **Privileged environment**: the `e2e/vm` fixture (verified working
+    2026-06-12) — a KVM guest (`vm.sh up && vm.sh provision`) booting the
+    Ubuntu 24.04 cloud image from the read-only image store
+    `~/blobs/os-image/`, with loopback ext4 + XFS and a file-backed ZFS pool
+    at `/mnt/{ext4,xfs,zfs}`. Guest kernel 6.8 ≥ the 5.17 floor. Use it for
+    everything the sandbox blocks (CAP_SYS_ADMIN fanotify marks, mkfs/mount,
+    ZFS). WSL2 (kernel 6.6) also works for ext4/XFS if running directly on
+    the host.
 - **CLI smoke**: `watch`/`events`/`scan` jsonl output parses line-by-line and
   round-trips through protojson.
 
@@ -518,3 +529,95 @@ All open questions were resolved in review (2026-06-11):
    collapsed into MODIFY) — the "write session ended" debounce signal for
    downstreams doing expensive derivation. `FAN_CLOSE_NOWRITE` stays out of
    the default mask.
+
+Decisions added during implementation (2026-06-11):
+
+6. **Glob library/semantics**: `github.com/bmatcuk/doublestar/v4`; include/
+   exclude patterns match the path **relative to the watch root** (e.g.
+   `.git/**`, `**/*.tmp`), both in config and in Subscribe/Scan requests.
+7. **`FileEvent.is_dir`** added (field 8), set from the fanotify event mask
+   (`FAN_ONDIR`): DELETE/MOVE carry no StatInfo, and downstreams need to know
+   whether to prune a subtree or drop a single record.
+8. **gRPC server reflection**: registered unconditionally — the unix socket is
+   already permission-gated; reflection only exposes the (public) schema.
+
+Decisions added during M2 implementation (2026-06-12):
+
+9. **Exclude-glob semantics follow doublestar natively** (user-confirmed):
+   `dir/**` matches `dir` itself as well as its contents (verified against
+   doublestar v4.10), so `exclude: [".git/**"]` also suppresses events for the
+   `.git` directory entry itself. No custom contents-only refinement.
+
+## 9. Implementation state
+
+Updated as milestones land, so work can resume from this file alone.
+
+### M0 spike results (2026-06-11, podman container on WSL2 kernel 6.6)
+
+- **getdents/d_off (spike/getdents, run on btrfs): PASS.**
+  - 300 k-entry dir: full enumeration 96 ms (~3.1 M entries/sec), 1 MiB
+    getdents buffer (RSS delta in the spike is verification bookkeeping, not
+    enumeration cost).
+  - Close-fd → reopen → `lseek(cookie)` resume: union exactly equals the file
+    set — 0 duplicates, 0 missing.
+  - Mutation while paused (1 000 deleted + 1 000 created): all 168 930
+    untouched entries seen exactly once; 0 stale deleted entries; new files
+    happened to all appear (POSIX allows either way — do not rely on it).
+  - btrfs d_off values are small sequential ints; final entry reports
+    0x7fffffff. Treat cookies as fully opaque.
+  - ext4 / XFS / ZFS cookie verification **pending real-host run** (container
+    has no mkfs/zfs).
+- **fanotify FID mode (spike/fanotify): BLOCKED in this container, design
+  unrefuted.** `fanotify_init(FAN_CLASS_NOTIF|FAN_REPORT_DFID_NAME)` succeeds;
+  `fanotify_mark(FAN_MARK_FILESYSTEM)` fails `EPERM` (CapEff lacks
+  CAP_SYS_ADMIN over the mount ns). Event-kind verification (incl. FAN_RENAME
+  pairing and name resolution) **must be re-run on a real host** —
+  `go run ./spike/fanotify` is kept runnable for that purpose.
+
+### VM verification environment (2026-06-12)
+
+The sandbox now passes through `/dev/kvm`; a KVM-based verification VM is
+established and confirmed working, unblocking the pending M0 re-runs and the
+future privileged e2e suite. Facts:
+
+- **Fixture**: `e2e/vm/vm.sh` (`up` / `provision` / `ssh` / `scp` / `down` /
+  `destroy`) + `e2e/vm/guest-fs-setup.sh`. Runtime artifacts (qcow2 overlay,
+  ssh key, rendered seed, logs) live in gitignored `e2e/vm/run/`.
+- **Images**: `~/blobs/os-image/` is the read-only image store (user-managed;
+  the sandbox cannot write it). Base: `ubuntu-24.04-server-cloudimg-amd64.img`
+  (cloud image — pre-installed qcow2 + cloud-init; boots to ssh in ~40 s, no
+  installer). The VM disk is a qcow2 **overlay** backed by the read-only base;
+  `destroy` + `up` = pristine guest. sha256 verified against upstream
+  `SHA256SUMS`.
+- **Confirmed working**: KVM acceleration; boot + cloud-init (NoCloud over
+  HTTP); ssh; apt; `provision` mounted loopback **ext4** (`/dev/loop0`),
+  loopback **XFS** (`/dev/loop1`), and a file-backed **ZFS** pool
+  (`spikepool/data`) at `/mnt/{ext4,xfs,zfs}`. Guest: Ubuntu 24.04, kernel
+  **6.8.0-117-generic**. ZFS kernel module comes from
+  `linux-modules-extra-$(uname -r)` (cloud image does not ship it).
+- **Sandbox quirks encoded in the fixture** (do not rediscover these):
+  qemu vvfat delivered all-NUL seed file contents → seed is served over HTTP
+  (`10.0.2.2`, SMBIOS `ds=nocloud;s=…`); slirp UDP DNS forwarding is broken →
+  `vm.sh up` pins host-resolved `/etc/hosts` entries for the apt mirrors
+  (guest TCP egress works); without an explicit `bootindex` SeaBIOS can pick
+  the wrong disk and spin in a reboot loop.
+- **Still pending** (now one command away): fanotify event-kind matrix +
+  `FAN_RENAME` pairing and getdents `d_off` cookie resume on ext4/XFS/ZFS —
+  build the spikes (`spike/getdents` honors `SPIKE_SCRATCH=/mnt/<fs>/…`;
+  `spike/fanotify/drive.sh` scripts the event sequence), `vm.sh scp` them in,
+  run on each mount. The ZFS FID/exportfs question (§4.1) resolves with the
+  fanotify run.
+
+### Milestone status
+
+- [x] M0 — spikes (getdents PASS on btrfs; fanotify blocked by container —
+      re-run now unblocked via the `e2e/vm` fixture, see above; ext4/XFS/ZFS
+      matrix still to run)
+- [x] M1 — skeleton: skill-conformant cobra scaffold (all commands + flags,
+      run functions stubbed "not implemented yet"), helpers copied,
+      `pkg/overwatch/{version,config}.go` with layering tests, `pkg/api` buf
+      module generated (`buf lint` clean), deps wired; build/vet/lint/tests
+      green.
+- [ ] M2 — live events (in progress)
+- [ ] M3 — scan
+- [ ] M4 — hardening

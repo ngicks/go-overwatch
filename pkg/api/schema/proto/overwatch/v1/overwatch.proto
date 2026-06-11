@@ -1,0 +1,137 @@
+syntax = "proto3";
+
+package overwatch.v1;
+
+import "google/protobuf/timestamp.proto";
+
+service OverwatchService {
+  // Live events + short-gap replay from the in-memory ring.
+  rpc Subscribe(SubscribeRequest) returns (stream SubscribeResponse);
+  // Client-pulled, paced walk of a subtree. No client = no walk.
+  rpc Scan(ScanRequest) returns (stream ScanResponse);
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message SubscribeRequest {
+  uint64 from_seq = 1; // 0 = live tail only
+  repeated string include = 2; // path globs; empty = all configured roots
+  repeated string exclude = 3;
+}
+
+message SubscribeResponse {
+  oneof item {
+    FileEvent event = 1;
+    GapMarker gap = 2;
+  }
+}
+
+enum EventKind {
+  EVENT_KIND_UNSPECIFIED = 0;
+  EVENT_KIND_CREATE = 1;
+  EVENT_KIND_MODIFY = 2; // FAN_MODIFY: data changed; may fire many times per write session
+  EVENT_KIND_DELETE = 3;
+  EVENT_KIND_MOVE = 4; // always paired old/new (FAN_RENAME; kernel floor 5.17)
+  EVENT_KIND_ATTRIB = 5;
+  EVENT_KIND_CLOSE_WRITE = 6; // writable fd closed: "write session ended". May fire with
+                              // no actual change; debounce trigger for expensive
+                              // downstream work (hashing, thumbnails). Not emitted by
+                              // long-lived writers until they close; mmap blind spot applies.
+}
+
+enum Origin {
+  ORIGIN_UNSPECIFIED = 0;
+  ORIGIN_FANOTIFY = 1;
+  ORIGIN_SCAN = 2; // reserved: server-initiated scrub (future)
+}
+
+message FileEvent {
+  uint64 seq = 1;
+  google.protobuf.Timestamp time = 2;
+  EventKind kind = 3;
+  Origin origin = 4;
+  string path = 5;
+  string old_path = 6; // EVENT_KIND_MOVE only
+  StatInfo stat = 7; // best effort; absent for DELETE
+  bool is_dir = 8; // from the fanotify event mask (FAN_ONDIR); lets downstreams
+                   // prune a subtree on dir DELETE/MOVE where stat is absent
+}
+
+enum GapKind {
+  GAP_KIND_UNSPECIFIED = 0;
+  GAP_KIND_STREAM_START = 1; // daemon (re)started: anything before is unknown
+  GAP_KIND_OVERFLOW = 2; // FAN_Q_OVERFLOW: kernel dropped events
+  GAP_KIND_RING_EVICTED = 3; // from_seq older than ring retention
+  GAP_KIND_SUBSCRIBER_LAGGED = 4; // this subscriber was too slow; events dropped
+}
+
+message GapMarker {
+  uint64 seq = 1;
+  google.protobuf.Timestamp time = 2;
+  GapKind kind = 3;
+}
+
+message ScanRequest {
+  string root = 1; // must be under a configured watch root
+  repeated string include = 2;
+  repeated string exclude = 3;
+  double max_ops_per_sec = 4; // requester pace; 0 = server default;
+                              // always additionally capped by global budget
+  bytes resume_cursor = 5; // opaque (dir path + d_off cookie)
+}
+
+message ScanResponse {
+  oneof item {
+    ObservationBatch batch = 1; // batched to amortize stream overhead
+    ScanCursor cursor = 2; // periodic checkpoint for resume
+    ScanDone done = 3;
+  }
+}
+
+message Observation { // idempotent: "path exists with these attrs now"
+  string path = 1;
+  StatInfo stat = 2;
+}
+
+message ObservationBatch {
+  repeated Observation observations = 1;
+}
+
+message ScanCursor {
+  bytes cursor = 1;
+}
+
+message ScanDone {
+  uint64 dirs_visited = 1;
+  uint64 entries_observed = 2;
+}
+
+message StatInfo {
+  uint64 size = 1;
+  uint32 mode = 2; // type bits + perms (unix)
+  google.protobuf.Timestamp mtime = 3;
+  google.protobuf.Timestamp ctime = 4;
+  uint64 ino = 5;
+  uint64 dev = 6;
+  uint32 nlink = 7;
+  uint32 uid = 8;
+  uint32 gid = 9;
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  string version = 1;
+  repeated WatchRootStatus roots = 2;
+  uint64 ring_head_seq = 3;
+  uint64 ring_tail_seq = 4;
+  uint32 subscribers = 5;
+  uint32 active_scans = 6;
+}
+
+message WatchRootStatus {
+  string root = 1;
+  string fs_type = 2; // ext4 / xfs / zfs ...
+  string fsid = 3;
+  bool marked = 4;
+  string error = 5;
+}
