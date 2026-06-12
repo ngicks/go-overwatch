@@ -1,11 +1,14 @@
 package commands
 
 import (
-	"fmt"
+	"context"
+	"errors"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/ngicks/go-overwatch/pkg/overwatch"
+	"github.com/ngicks/go-overwatch/pkg/overwatch/cli"
 )
 
 func watchCmd(parent *cobra.Command, flagConfig *string) {
@@ -34,6 +37,33 @@ func runWatch(cmd *cobra.Command, _ []string, flagConfig, flagRoot string) error
 	if cmd.Flags().Changed("root") {
 		cfg.Watch = []overwatch.WatchRoot{{Root: flagRoot}}
 	}
-	_ = cfg
-	return fmt.Errorf("not implemented yet: implemented in M2/M3")
+	w, err := overwatch.New(cfg)
+	if err != nil {
+		return err
+	}
+
+	ctx := cmd.Context()
+	sub, err := w.Subscribe(ctx, overwatch.SubscribeOptions{})
+	if err != nil {
+		return err
+	}
+
+	eg, egCtx := errgroup.WithContext(ctx)
+	eg.Go(func() error { return w.Run(egCtx) })
+	eg.Go(func() error {
+		wr := cli.NewSubscribeResponseWriter(cmd.OutOrStdout())
+		for item, err := range sub.Events() {
+			if err != nil {
+				if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+					return nil
+				}
+				return err
+			}
+			if err := wr.Write(item); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return eg.Wait()
 }

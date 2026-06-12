@@ -42,6 +42,10 @@ type Watcher struct {
 	// permits. Built by New; immutable thereafter.
 	enabledKinds map[EventKind]bool
 
+	// dirInvalidator, when set via SetDirInvalidator, receives cache
+	// invalidations from the pump (plan decision 10). See scanhook.go.
+	dirInvalidator atomic.Pointer[DirInvalidator]
+
 	// rootStatuses is updated by the pump goroutine and read by Status.
 	// Protected by the atomic pattern: the pump writes the whole slice once
 	// (after setup), Status reads it. A mutex would be cleaner for dynamic

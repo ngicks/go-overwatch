@@ -5,7 +5,8 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/ngicks/go-overwatch/pkg/overwatch"
+	overwatchv1 "github.com/ngicks/go-overwatch/pkg/api/gen/proto/go/overwatch/v1"
+	"github.com/ngicks/go-overwatch/pkg/overwatch/cli"
 )
 
 func clientStatusCmd(
@@ -29,15 +30,22 @@ func clientStatusCmd(
 func runClientStatus(
 	cmd *cobra.Command,
 	_ []string,
-	flagConfig string,
+	_ string,
 	socketPath string,
 ) error {
-	cfg, err := overwatch.LoadConfig(flagConfig)
+	conn, err := dialSocket(socketPath)
 	if err != nil {
 		return err
 	}
-	_ = cfg
-	_ = cmd
-	_ = socketPath
-	return fmt.Errorf("not implemented yet: implemented in M2/M3")
+	defer conn.Close()
+
+	client := overwatchv1.NewOverwatchServiceClient(conn)
+	ctx := cmd.Context()
+
+	resp, err := client.Status(ctx, &overwatchv1.StatusRequest{})
+	if err != nil {
+		return fmt.Errorf("status from %s: %w", socketPath, err)
+	}
+
+	return cli.WriteProtoJSONL(cmd.OutOrStdout(), resp)
 }

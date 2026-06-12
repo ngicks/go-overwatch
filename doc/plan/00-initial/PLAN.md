@@ -380,9 +380,14 @@ subscribers so).
   limitation otherwise (downstream heals via Scan).
 - Raw syscall layer via `golang.org/x/sys/unix` in `internal/fanotify`
   (unstable surface → `internal/`), engine logic in `pkg/overwatch`.
-- ZFS caveat: FID mode requires exportfs support — expected to work (ZFS is
-  NFS-exportable) but **must be verified in the M0 spike** before the design
-  is locked.
+- ZFS caveat: FID mode requires exportfs support — **VERIFIED working**
+  (2026-06-12, e2e VM, kernel 6.8, OpenZFS via zfsutils 2.2): filesystem mark,
+  all event kinds, FAN_RENAME pairing, and FID→path resolution all behave
+  identically to ext4/XFS.
+- **mount_fd must NOT be O_PATH**: `open_by_handle_at` rejects an O_PATH
+  mount_fd with `EBADF` (verified on kernel 6.8 via probe; affected the
+  resolver until fixed 2026-06-12). Open the mount point
+  `O_RDONLY|O_DIRECTORY` instead.
 
 ### 4.2 Ring buffer + broadcaster
 
@@ -547,6 +552,22 @@ Decisions added during M2 implementation (2026-06-12):
    `dir/**` matches `dir` itself as well as its contents (verified against
    doublestar v4.10), so `exclude: [".git/**"]` also suppresses events for the
    `.git` directory entry itself. No custom contents-only refinement.
+10. **Scan composes at the server layer, not on Watcher** (user-confirmed,
+    2026-06-12): `pkg/overwatch/scan` imports `pkg/overwatch` (Filter,
+    StatInfo, LimitsConfig), so `Watcher` cannot hold a `scan.Engine` — the
+    §3.2 `Watcher.Scan` method is **amended away**. Instead: `Watcher` exposes
+    a consumer-side `DirInvalidator` interface (`SetDirInvalidator`); the
+    fanotify pump calls `Invalidate(dir)` on directory-touching events; the
+    composition layer (`serve` / `walk` commands) constructs `scan.New(
+    cfg.Limits)` next to the Watcher and ties them; the gRPC `Scan` handler
+    consumes the engine directly and reports `active_scans` from it.
+
+Decisions added during M4 (2026-06-12):
+
+11. **`client events --exclude` added** (user-confirmed): the §3.3 CLI sketch
+    listed only `--include`, but the Subscribe proto carries both; the flag is
+    wired for parity (same doublestar root-relative semantics as everywhere
+    else).
 
 ## 9. Implementation state
 
@@ -573,6 +594,40 @@ Updated as milestones land, so work can resume from this file alone.
   CAP_SYS_ADMIN over the mount ns). Event-kind verification (incl. FAN_RENAME
   pairing and name resolution) **must be re-run on a real host** —
   `go run ./spike/fanotify` is kept runnable for that purpose.
+
+### M0 spike results — real-fs matrix (2026-06-12, e2e VM, kernel 6.8.0-117-generic)
+
+- **fanotify FID mode (spike/fanotify): PASS on ext4, XFS, and ZFS.**
+  - `fanotify_init(FAN_CLASS_NOTIF|FAN_REPORT_DFID_NAME)` +
+    `fanotify_mark(FAN_MARK_FILESYSTEM)` succeed on all three (ZFS included —
+    resolves the §4.1 exportfs question).
+  - All masked kinds delivered on all three: CREATE, MODIFY, CLOSE_WRITE,
+    ATTRIB, RENAME, DELETE, with ONDIR variants. FAN_RENAME always arrives as
+    paired OLD_DFID_NAME/NEW_DFID_NAME records with correct entry names.
+  - Full dir-handle→path resolution works (0 resolve errors across the matrix)
+    **after fixing the mount-fd bug**: an O_PATH mount fd makes
+    `open_by_handle_at` fail `EBADF` on every event (kernel 6.8). Both the
+    spike and `internal/fanotify/resolver.go` were fixed to open the mount
+    point `O_RDONLY|O_DIRECTORY`. This bug would have shipped silently —
+    container spikes could not catch it (mark was EPERM-blocked there).
+  - Cross-fs nuance: event-bit coalescing differs — ext4 delivered
+    `CREATE|MODIFY` as one event with `CLOSE_WRITE` separate; XFS/ZFS
+    delivered `CREATE` then `MODIFY|CLOSE_WRITE`. Engines must treat each set
+    bit independently (the pump's maskKindTable already does).
+  - Driver gotcha (encoded in spike/fanotify/drive.sh): stop the spike with
+    SIGTERM, not SIGINT — bash runs async children with SIGINT ignored, and Go
+    inherits that disposition unless the program installs a handler.
+- **getdents/d_off (spike/getdents): PASS on ext4, XFS, and ZFS** (300 k-entry
+  dir per fs, loopback ext4/XFS + file-backed ZFS pool).
+  - Close-fd → reopen → `lseek(cookie)` resume: 0 duplicates, 0 missing on all
+    three; mutation-while-paused: untouched entries exactly-once on all three.
+  - Throughput 1.3–1.7 M entries/sec (1 MiB getdents buffer, VM).
+  - Cookie shapes differ wildly per fs — ext4: 64-bit hash-like values
+    (terminator `0x7fffffffffffffff`); XFS: small sequential ints; ZFS:
+    mid-range clustered ints; btrfs (earlier run): small sequential ints with
+    `0x7fffffff` terminator. Confirms cookies must be treated as fully opaque
+    `(dir, cookie)` pairs — never compared, ordered, or persisted across
+    directories.
 
 ### VM verification environment (2026-06-12)
 
@@ -608,16 +663,105 @@ future privileged e2e suite. Facts:
   run on each mount. The ZFS FID/exportfs question (§4.1) resolves with the
   fanotify run.
 
+### M2 implementation notes (2026-06-12)
+
+Deviations / decisions of record made during M2, kept so the code and plan
+stay reconcilable:
+
+- **Domain→proto conversion lives in `pkg/overwatch/cli`** (exported) and is
+  reused by `pkg/overwatch/grpcserver` — §3.1's "conversion lives next to the
+  gRPC server" is satisfied by reuse rather than duplication; no import cycle.
+- **`Watcher.Publish` exists** (publish.go) as a programmatic event-injection
+  escape hatch (testing harnesses, replay-on-start). Single-writer contract
+  applies; not part of the §3.2 surface proper.
+- **Lag markers are guaranteed**: the broadcaster reserves one channel slot
+  per subscriber beyond the item watermark, so `GAP(SUBSCRIBER_LAGGED)` can
+  always be enqueued at the lag transition (the naive design could silently
+  drop the marker when the buffer was full — caught by tests).
+- **`WatchRoot.Exclude` uses `json:"exclude,omitzero"`** — intentional;
+  valid since Go 1.24 (module targets 1.26).
+- Stale-handle resolutions are counted (`Resolver` atomic counter) and
+  surfaced via `Status.StaleResolveCount` per §4.1.
+
+### M4 implementation notes (2026-06-12)
+
+- **E2E suite** (`e2e/overwatch/`, gated `OVERWATCH_E2E=1` + root;
+  parameterised by `OVERWATCH_E2E_ROOTS`, default `/mnt/{ext4,xfs,zfs}`):
+  `live_events_test.go` (event-kind matrix incl. exact MOVE pairing, per-path
+  ATTRIB/CLOSE_WRITE, IsDir create/delete), `gaps_test.go` (restart →
+  STREAM_START, RING_EVICTED via tiny ring + `Publish`, SUBSCRIBER_LAGGED via
+  unconsumed subscriber + post-lag second batch, OVERFLOW), `scan_test.go`
+  (coverage vs ground truth incl. 100k-entry dir, cursor resume, shared global
+  rate ceiling, invalid-cursor → ErrInvalidRequest), `cli_smoke_test.go`
+  (protojson round-trip of `walk --no-fanotify` / `watch` output; needs
+  `OVERWATCH_BINARY`). **Full suite PASS on ext4+XFS+ZFS** (e2e VM, kernel
+  6.8, 2026-06-12). Run procedure documented in `e2e/vm/README.md` —
+  binaries must be `CGO_ENABLED=0` static.
+- **Scan cursor-resume bug found by the suite and fixed**: resume walked only
+  the cursor directory — the pending DFS (sorted-after siblings along the
+  spine, and the cursor dir's own subdirs) was never re-derived, silently
+  dropping whole untouched subtrees (identical on all three filesystems).
+  Fix in `pkg/overwatch/scan` (`buildResumeStack`): re-derive pending state
+  from the cursor path per §4.3 — walk the spine from root, push sorted-after
+  siblings per level; enumerate the cursor dir from offset 0 for its subdirs
+  (descent happens only after full enumeration, so none were entered yet) and
+  skip subdir collection during its cookie-offset rescan. Spine missing
+  between passes → graceful restart from root. Unprivileged regression tests
+  in `scan_resume_test.go` (flat, deep-spine, cursor-dir-with-subdirs).
+- **FAN_Q_OVERFLOW made deterministically testable**: the kernel queue depth
+  is read from `/proc/sys/fs/fanotify/max_queued_events` at `fanotify_init`
+  time; the e2e test lowers it (parent-level `t.Cleanup` restores) so a
+  ~20k-op burst reliably overflows. A plain storm does NOT overflow the
+  default 16384-deep queue against the continuously-draining pump.
+- **Subscriber-lag semantics confirmed**: a fully-lagged subscriber receives
+  buffer + lag marker and nothing more from the dropped batch (by design —
+  dropped events are gone); continued delivery is only observable with events
+  published after the lag transition. The e2e test encodes this.
+- **Scan root is not self-observed**: observations cover entries found within
+  directories; the requested root itself is never emitted (it is not an entry
+  of anything in scope). Downstreams should stat the root themselves if they
+  need it.
+- **Docs delivered**: root `README.md`, `doc/ops/systemd.md` +
+  `overwatch.service` (root and non-root+AmbientCapabilities variants;
+  ProtectHome caveat), `doc/ops/containers.md` (socket bind-mount, SELinux
+  `:z`, TCP listener limits — CLI client is unix-socket-only).
+
 ### Milestone status
 
-- [x] M0 — spikes (getdents PASS on btrfs; fanotify blocked by container —
-      re-run now unblocked via the `e2e/vm` fixture, see above; ext4/XFS/ZFS
-      matrix still to run)
+- [x] M0 — spikes **complete** (2026-06-12): getdents PASS on
+      btrfs/ext4/XFS/ZFS; fanotify FID-mode PASS on ext4/XFS/ZFS incl. the
+      ZFS exportfs question; found+fixed the O_PATH mount-fd resolver bug.
+      See "M0 spike results" sections above.
 - [x] M1 — skeleton: skill-conformant cobra scaffold (all commands + flags,
       run functions stubbed "not implemented yet"), helpers copied,
       `pkg/overwatch/{version,config}.go` with layering tests, `pkg/api` buf
       module generated (`buf lint` clean), deps wired; build/vet/lint/tests
       green.
-- [ ] M2 — live events (in progress)
-- [ ] M3 — scan
-- [ ] M4 — hardening
+- [x] M2 — live events **code-complete** (2026-06-12): fanotify engine pump
+      (`Watcher` New/Run/Subscribe/Status, one listener+resolver per fsid,
+      paired-rename translation, pre-ring filtering), ring + broadcaster
+      (with guaranteed lag-marker delivery via a reserved channel slot),
+      `pkg/overwatch/grpcserver` (Subscribe/Status on unix socket, reflection,
+      graceful stop), `pkg/overwatch/cli` (domain↔proto conversion + protojson
+      jsonl), CLI wiring (`server serve`, `watch`, `client events`,
+      `client status`). All unit-tested (`-race`); privileged end-to-end
+      behavior is verified in M4's VM e2e suite.
+- [x] M3 — scan **code-complete** (2026-06-12): engine in `pkg/overwatch/scan`
+      (getdents walker, global budget, singleflight, LRU dir cache, versioned
+      cursors, `ActiveScans`) with unprivileged tests; pump→cache invalidation
+      per decision 10 (`SetDirInvalidator`); Scan RPC (root validation →
+      InvalidArgument via `scan.ErrInvalidRequest`, 128-observation batching,
+      engine-sourced `active_scans` in Status); scan jsonl
+      (`cli.ScanResponseWriter`); `client scan` and `walk` (both modes;
+      interleaving runners live in `pkg/overwatch/cli/walk_runner.go`;
+      `--resume` cursors are base64url-no-pad, matching protojson bytes
+      encoding, with std-base64 fallback). Smoke-verified unprivileged
+      (`walk --no-fanotify`). Real-fs behavior → M4 e2e.
+- [x] M4 — hardening **complete** (2026-06-12): full e2e suite green on
+      ext4+XFS+ZFS in the verification VM (live events, all four gap paths —
+      OVERFLOW deterministic via queue-depth sysctl —, scan coverage/resume/
+      rate-ceiling, CLI jsonl smoke); found and fixed the scan cursor-resume
+      DFS-rederivation bug; README + doc/ops (systemd, containers) shipped;
+      `client events --exclude` added (decision 11). See "M4 implementation
+      notes" above.
+- Next: "Later" items (§4.4 backends, metrics endpoint) remain out of scope.

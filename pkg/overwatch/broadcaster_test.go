@@ -216,12 +216,14 @@ func TestBroadcasterSubscriberLagged(t *testing.T) {
 	fastItems := make([]Item, 0, numPubs)
 	go func() {
 		defer close(fastDone)
+		received := 0 // goroutine-local: fastItems belongs to the main goroutine
 		for item, err := range fastSub.Events() {
 			if err != nil {
 				return
 			}
 			fastAck <- item
-			if len(fastItems)+1 == numPubs {
+			received++
+			if received == numPubs {
 				// Received everything; cancel the subscription so Events() exits.
 				fastCancel()
 			}
@@ -441,11 +443,15 @@ func TestBroadcasterFromSeqZeroLiveTailOnly(t *testing.T) {
 // TestBroadcasterConcurrentPublishNoRace exercises concurrent publishes while
 // multiple subscribers drain concurrently, to be run with -race to detect data
 // races in the broadcaster / ring path.
+//
+// Subscriber buffers are sized to hold every published item so no subscriber
+// can lag: lag-drop semantics are deliberately out of scope here (covered by
+// TestBroadcasterSubscriberLagged); this test must be deterministic.
 func TestBroadcasterConcurrentPublishNoRace(t *testing.T) {
 	const numSubs = 4
 	const numPubs = 256
 
-	b, _ := newTestBroadcaster(128, 64)
+	b, _ := newTestBroadcaster(numPubs*2, numPubs)
 	defer b.Close()
 
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
@@ -462,14 +468,23 @@ func TestBroadcasterConcurrentPublishNoRace(t *testing.T) {
 	}
 
 	// Publish single-goroutine (contract), drain from multiple goroutines.
+	// Drain goroutines must not call t.Fatal; they record and the main
+	// goroutine asserts after wg.Wait.
 	var wg sync.WaitGroup
 	seqSets := make([][]uint64, numSubs)
+	drainErrs := make([]error, numSubs)
 	for i, sub := range subs {
 		wg.Go(func() {
-			items := collectN(t, ctx, sub, numPubs)
-			seqs := make([]uint64, len(items))
-			for j, it := range items {
-				seqs[j] = it.Seq()
+			var seqs []uint64
+			for item, err := range sub.Events() {
+				if err != nil {
+					drainErrs[i] = err
+					return
+				}
+				seqs = append(seqs, item.Seq())
+				if len(seqs) == numPubs {
+					break
+				}
 			}
 			seqSets[i] = seqs
 		})
@@ -484,6 +499,10 @@ func TestBroadcasterConcurrentPublishNoRace(t *testing.T) {
 
 	// Every subscriber must have received the same monotonically-increasing seqs.
 	for i, seqs := range seqSets {
+		if drainErrs[i] != nil {
+			t.Errorf("sub %d: drain error after %d items: %v", i, len(seqs), drainErrs[i])
+			continue
+		}
 		if len(seqs) != numPubs {
 			t.Errorf("sub %d: got %d items, want %d", i, len(seqs), numPubs)
 			continue

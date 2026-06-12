@@ -24,8 +24,10 @@ const resolverCacheSize = 512
 // Resolver translates directory [FileHandle] values to filesystem paths via
 // open_by_handle_at + /proc/self/fd readlink.
 //
-// It holds an open O_PATH fd on the watched mount point, which is required by
-// open_by_handle_at as the mount_fd argument.
+// It holds an open O_RDONLY|O_DIRECTORY fd on the watched mount point, which
+// open_by_handle_at requires as the mount_fd argument. An O_PATH fd is NOT
+// usable here: the kernel (verified on 6.8) rejects it with EBADF — found by
+// the M0 spike run on the e2e VM.
 //
 // A small bounded LRU-style cache (map with eviction on overflow) avoids
 // repeated syscalls for hot directories. Cache invalidation is coarse:
@@ -41,10 +43,10 @@ type Resolver struct {
 	cache map[string]string // FileHandle.Key() → absolute dir path
 }
 
-// NewResolver opens mountPoint with O_PATH and returns a Resolver bound to it.
+// NewResolver opens mountPoint read-only and returns a Resolver bound to it.
 // mountPoint must be a directory on the filesystem being monitored.
 func NewResolver(mountPoint string) (*Resolver, error) {
-	fd, err := unix.Open(mountPoint, unix.O_PATH|unix.O_CLOEXEC, 0)
+	fd, err := unix.Open(mountPoint, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 	if err != nil {
 		return nil, fmt.Errorf("fanotify resolver: open mount point %q: %w", mountPoint, err)
 	}

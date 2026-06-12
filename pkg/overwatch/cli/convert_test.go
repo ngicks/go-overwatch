@@ -112,8 +112,8 @@ func TestStatInfoToProto_Fields(t *testing.T) {
 		Ino:   9999,
 		Dev:   1234,
 		Nlink: 2,
-		UID:   1000,
-		GID:   100,
+		Uid:   1000,
+		Gid:   100,
 	}
 	p := cli.StatInfoToProto(si)
 	if p == nil {
@@ -140,11 +140,11 @@ func TestStatInfoToProto_Fields(t *testing.T) {
 	if p.Nlink != si.Nlink {
 		t.Errorf("Nlink: got %d, want %d", p.Nlink, si.Nlink)
 	}
-	if p.Uid != si.UID {
-		t.Errorf("Uid: got %d, want %d", p.Uid, si.UID)
+	if p.Uid != si.Uid {
+		t.Errorf("Uid: got %d, want %d", p.Uid, si.Uid)
 	}
-	if p.Gid != si.GID {
-		t.Errorf("Gid: got %d, want %d", p.Gid, si.GID)
+	if p.Gid != si.Gid {
+		t.Errorf("Gid: got %d, want %d", p.Gid, si.Gid)
 	}
 }
 
@@ -219,8 +219,8 @@ func TestFileEventToProto_WithStat(t *testing.T) {
 		Ino:   1,
 		Dev:   2,
 		Nlink: 1,
-		UID:   0,
-		GID:   0,
+		Uid:   0,
+		Gid:   0,
 	}
 	fe := overwatch.FileEvent{
 		Seq:    1,
@@ -293,7 +293,7 @@ func TestSubscribeResponseWriter_LineFormat(t *testing.T) {
 			Path:   "/srv/data/foo.txt",
 			Stat: &overwatch.StatInfo{
 				Size: 512, Mode: 0o644, Mtime: now, Ctime: now,
-				Ino: 10, Dev: 5, Nlink: 1, UID: 1000, GID: 1000,
+				Ino: 10, Dev: 5, Nlink: 1, Uid: 1000, Gid: 1000,
 			},
 		}),
 		overwatch.NewGapItem(overwatch.GapMarker{
@@ -356,7 +356,7 @@ func TestSubscribeResponseWriter_RoundTrip(t *testing.T) {
 			Path:   "/srv/data/bar.bin",
 			Stat: &overwatch.StatInfo{
 				Size: 8192, Mode: 0o600, Mtime: now, Ctime: now,
-				Ino: 77, Dev: 3, Nlink: 1, UID: 500, GID: 500,
+				Ino: 77, Dev: 3, Nlink: 1, Uid: 500, Gid: 500,
 			},
 			IsDir: false,
 		}),

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -183,7 +184,21 @@ func (w *Watcher) pumpFsid(ctx context.Context, fss *fsState) error {
 			w.staleCount.Add(uint64(stale))
 		}
 
+		inv := w.loadDirInvalidator()
 		for _, item := range items {
+			// Scan-cache invalidation (plan decision 10): any event on a path
+			// changes its parent directory's listing or entry stats. Done
+			// before filtering — an excluded file's create still stales the
+			// cached listing of its (possibly scannable) parent dir.
+			if inv != nil && !item.IsGap {
+				if p := item.Event.Path; p != "" {
+					inv.Invalidate(filepath.Dir(p))
+				}
+				if op := item.Event.OldPath; op != "" {
+					inv.Invalidate(filepath.Dir(op))
+				}
+			}
+
 			// Stat best-effort for non-DELETE, non-GAP events with a known path.
 			if !item.IsGap && item.Event.Stat == nil &&
 				item.Event.Kind != EventKindDelete && item.Event.Path != "" {
@@ -244,8 +259,8 @@ func statPath(path string) *StatInfo {
 		Ino:   st.Ino,
 		Dev:   st.Dev,
 		Nlink: uint32(st.Nlink),
-		UID:   st.Uid,
-		GID:   st.Gid,
+		Uid:   st.Uid,
+		Gid:   st.Gid,
 	}
 }
 

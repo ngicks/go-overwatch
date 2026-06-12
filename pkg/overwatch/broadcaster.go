@@ -137,12 +137,16 @@ func (b *Broadcaster) Subscribe(
 	b.nextID++
 
 	// Pre-size the channel to hold the snapshot plus the live buffer so that
-	// pre-loading the snapshot never blocks.
-	chCap := len(snapshot) + 1 + b.subBuf // +1 for possible eviction gap
+	// pre-loading the snapshot never blocks. One extra slot beyond itemCap is
+	// reserved for a GapSubscriberLagged marker: normal items are refused once
+	// itemCap is reached, so the marker enqueue in offer can never fail and a
+	// lagging subscriber is guaranteed to learn about its gap.
+	itemCap := len(snapshot) + 1 + b.subBuf // +1 for possible eviction gap
 	s := &subscription{
 		id:      id,
 		b:       b,
-		ch:      make(chan Item, chCap),
+		ch:      make(chan Item, itemCap+1),
+		itemCap: itemCap,
 		ctx:     ctx,
 		stopped: make(chan struct{}),
 	}
@@ -203,6 +207,11 @@ type subscription struct {
 	ch  chan Item
 	ctx context.Context
 
+	// itemCap is the number of channel slots normal items may occupy. The
+	// channel's real capacity is itemCap+1; the extra slot is reserved for a
+	// GapSubscriberLagged marker so its enqueue can never fail (see offer).
+	itemCap int
+
 	// stopped is closed exactly once when the subscription is torn down.
 	// It signals the watcher goroutine launched in Subscribe to exit.
 	stopped chan struct{}
@@ -224,10 +233,13 @@ func (s *subscription) stop() {
 	})
 }
 
-// offer tries to send item to the subscriber's channel. If the channel is full
-// the item is dropped and, if no lag marker is already pending, a single
-// GapSubscriberLagged marker is enqueued. Consecutive drops are coalesced:
-// lagPending prevents duplicate back-to-back lag markers.
+// offer tries to send item to the subscriber's channel. Normal items may only
+// occupy itemCap slots; once that watermark is reached the item is dropped
+// and, if no lag marker is already pending, a single GapSubscriberLagged
+// marker is enqueued into the reserved extra slot. Because items are refused
+// at itemCap and at most one marker is outstanding per lag episode, the marker
+// enqueue cannot fail — a lagging subscriber always learns about its gap.
+// Consecutive drops are coalesced: lagPending prevents duplicate markers.
 //
 // lagPending is reset to false on the next successful normal-item delivery,
 // meaning the subscriber has drained enough to receive events again.
@@ -235,29 +247,35 @@ func (s *subscription) offer(item Item) {
 	s.offerMu.Lock()
 	defer s.offerMu.Unlock()
 
-	select {
-	case s.ch <- item:
-		// Successful delivery. If we were lagging, the subscriber has now
-		// drained enough to receive events — reset lag state so future drops
-		// inject a fresh marker.
-		s.lagPending = false
-	default:
-		// Channel full: drop item.
-		if !s.lagPending {
-			s.lagPending = true
-			// Best-effort enqueue of a lag marker. If the channel is
-			// completely full even for the marker, we drop the marker too;
-			// lagPending=true ensures we don't try again until the next
-			// successful delivery resets it.
-			lag := Item{IsGap: true, Gap: GapMarker{
-				Seq:  item.Seq(),
-				Time: time.Now(),
-				Kind: GapSubscriberLagged,
-			}}
-			select {
-			case s.ch <- lag:
-			default:
-			}
+	// len(s.ch) only decreases concurrently (the consumer drains; offer is the
+	// sole producer, serialised by offerMu), so this check cannot race into an
+	// over-full send.
+	if len(s.ch) < s.itemCap {
+		select {
+		case s.ch <- item:
+			// Successful delivery. If we were lagging, the subscriber has now
+			// drained enough to receive events — reset lag state so future
+			// drops inject a fresh marker.
+			s.lagPending = false
+			return
+		default:
+			// Unreachable while the single-producer contract holds; fall
+			// through to the drop path defensively.
+		}
+	}
+
+	// Watermark reached: drop item.
+	if !s.lagPending {
+		s.lagPending = true
+		lag := Item{IsGap: true, Gap: GapMarker{
+			Seq:  item.Seq(),
+			Time: time.Now(),
+			Kind: GapSubscriberLagged,
+		}}
+		select {
+		case s.ch <- lag:
+		default:
+			// Unreachable: the reserved slot guarantees room (see itemCap).
 		}
 	}
 }

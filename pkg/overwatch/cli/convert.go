@@ -85,8 +85,8 @@ func StatInfoToProto(si *overwatch.StatInfo) *overwatchv1.StatInfo {
 		Ino:   si.Ino,
 		Dev:   si.Dev,
 		Nlink: si.Nlink,
-		Uid:   si.UID,
-		Gid:   si.GID,
+		Uid:   si.Uid,
+		Gid:   si.Gid,
 	}
 }
 

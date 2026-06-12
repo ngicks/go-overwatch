@@ -76,8 +76,8 @@ func TestStatInfoFields(t *testing.T) {
 		Ino:   12345,
 		Dev:   6789,
 		Nlink: 1,
-		UID:   1000,
-		GID:   1000,
+		Uid:   1000,
+		Gid:   1000,
 	}
 	if si.Size != 1024 {
 		t.Errorf("Size = %d, want 1024", si.Size)
@@ -100,10 +100,10 @@ func TestStatInfoFields(t *testing.T) {
 	if si.Nlink != 1 {
 		t.Errorf("Nlink = %d, want 1", si.Nlink)
 	}
-	if si.UID != 1000 {
-		t.Errorf("UID = %d, want 1000", si.UID)
+	if si.Uid != 1000 {
+		t.Errorf("Uid = %d, want 1000", si.Uid)
 	}
-	if si.GID != 1000 {
-		t.Errorf("GID = %d, want 1000", si.GID)
+	if si.Gid != 1000 {
+		t.Errorf("Gid = %d, want 1000", si.Gid)
 	}
 }

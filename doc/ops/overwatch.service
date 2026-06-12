@@ -1,0 +1,31 @@
+[Unit]
+Description=overwatch filesystem watcher daemon
+Documentation=https://github.com/ngicks/go-overwatch
+After=local-fs.target
+
+[Service]
+Type=simple
+User=overwatch
+Group=overwatch
+
+ExecStart=/usr/local/bin/overwatch server serve --config /etc/overwatch/config.json
+Restart=on-failure
+RestartSec=5s
+
+# CAP_SYS_ADMIN is required for fanotify filesystem marks.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+AmbientCapabilities=CAP_SYS_ADMIN
+
+# The daemon creates /run/overwatch/<instance>/ (mode 0750) on startup.
+# RuntimeDirectory ensures cleanup on service stop.
+RuntimeDirectory=overwatch
+RuntimeDirectoryMode=0755
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ReadWritePaths=/run/overwatch
+
+[Install]
+WantedBy=multi-user.target

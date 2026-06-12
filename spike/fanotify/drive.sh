@@ -24,7 +24,10 @@ rmdir "$DIR/sub2"                # DELETE (ONDIR)
 rm "$DIR/b.txt"                  # DELETE
 sleep 2                          # let the spike drain the queue
 
-kill -INT "$PID"; wait "$PID" || true
+# TERM, not INT: bash runs async children with SIGINT ignored (no job
+# control), and the spike installs no SIGINT handler, so INT would be lost
+# and the wait below would hang forever.
+kill -TERM "$PID"; wait "$PID" || true
 echo "=== BEGIN $MNT ==="
 cat "$OUT"
 echo "=== END $MNT ==="

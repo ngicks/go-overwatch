@@ -273,12 +273,14 @@ func blockedExit(call string, err error) {
 }
 
 // ---------------------------------------------------------------------------
-// openMountFd returns an O_PATH fd on the given directory, usable as mountFD
+// openMountFd returns an O_RDONLY|O_DIRECTORY fd on the given directory,
+// usable as mountFD. NOTE: O_PATH does not work as open_by_handle_at's
+// mount_fd — kernel 6.8 returns EBADF (verified in the e2e VM).
 // for OpenByHandleAt.
 // ---------------------------------------------------------------------------
 
 func openMountFd(dir string) (int, error) {
-	return unix.Open(dir, unix.O_PATH|unix.O_CLOEXEC, 0)
+	return unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
 }
 
 // ---------------------------------------------------------------------------

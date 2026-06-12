@@ -109,8 +109,8 @@ type StatInfo struct {
 	Ino   uint64
 	Dev   uint64
 	Nlink uint32
-	UID   uint32
-	GID   uint32
+	Uid   uint32
+	Gid   uint32
 }
 
 // FileEvent is a single filesystem change observation. It is cheap to copy
