@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"iter"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +23,25 @@ import (
 	"github.com/ngicks/go-common/contextkey"
 	"github.com/ngicks/go-overwatch/internal/fanotify"
 )
+
+// eventListener is the Watcher's consumer-side view of a fanotify listener.
+// *fanotify.Listener satisfies it; tests substitute a pipe- or channel-backed
+// fake so the pump can be exercised without CAP_SYS_ADMIN (see the package
+// design rule "small interfaces at the consumer").
+type eventListener interface {
+	Events(ctx context.Context) iter.Seq2[fanotify.Event, error]
+	MarkFilesystem(path string, mask uint64) error
+	Close() error
+}
+
+// pathResolver is the Watcher's consumer-side view of a fanotify path resolver.
+// *fanotify.Resolver satisfies it; tests substitute a fake that returns canned
+// paths so translation can be exercised without open_by_handle_at.
+type pathResolver interface {
+	Resolve(fh fanotify.FileHandle) (string, error)
+	InvalidateAll()
+	Close() error
+}
 
 // Run owns the fanotify file descriptor(s) and event pump. It blocks until ctx
 // is cancelled (or a fatal startup error occurs), then tears down all file
@@ -151,8 +171,8 @@ type fsState struct {
 	fsidStr   string
 	mountRoot string // one of the configured roots on this filesystem
 	fsType    string
-	listener  *fanotify.Listener
-	resolver  *fanotify.Resolver
+	listener  eventListener
+	resolver  pathResolver
 	marked    bool
 }
 
@@ -187,7 +207,6 @@ func (w *Watcher) buildFsStates() ([]fsState, []WatchRootStatus) {
 			// Another root on the same filesystem; one listener covers all.
 			continue
 		}
-		seen[key] = struct{}{}
 
 		l, err := fanotify.New()
 		if err != nil {
@@ -201,6 +220,11 @@ func (w *Watcher) buildFsStates() ([]fsState, []WatchRootStatus) {
 			rootStatuses[i].Error = fmt.Sprintf("resolver: %v", err)
 			continue
 		}
+
+		// Mark the filesystem covered only after listener+resolver succeed.
+		// Marking before would strand a later, usable root on the same
+		// filesystem if setup failed for the first root we tried.
+		seen[key] = struct{}{}
 
 		states = append(states, fsState{
 			fsidKey:   key,

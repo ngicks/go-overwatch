@@ -57,15 +57,20 @@ func RunWalkWithFanotify(
 	req scan.Request,
 	out io.Writer,
 ) error {
-	sub, err := w.Subscribe(ctx, overwatch.SubscribeOptions{})
+	// pumpCtx is cancelled when we want the fanotify pump to stop. We use a
+	// child of ctx so that external cancellation still propagates. The live
+	// subscription is bound to pumpCtx too: [overwatch.Watcher.Run] returning
+	// does NOT close the broadcaster, so cancelling pumpCtx is the only thing
+	// that ends sub.Events(). Binding it here lets cancelPump tear the
+	// subscription down; otherwise the drain loops below would block forever
+	// waiting on a stream that never closes.
+	pumpCtx, cancelPump := context.WithCancel(ctx)
+	defer cancelPump()
+
+	sub, err := w.Subscribe(pumpCtx, overwatch.SubscribeOptions{})
 	if err != nil {
 		return fmt.Errorf("walk: subscribe: %w", err)
 	}
-
-	// pumpCtx is cancelled when we want the fanotify pump to stop. We use a
-	// child of ctx so that external cancellation still propagates.
-	pumpCtx, cancelPump := context.WithCancel(ctx)
-	defer cancelPump()
 
 	eg, egCtx := errgroup.WithContext(pumpCtx)
 
@@ -104,8 +109,12 @@ func RunWalkWithFanotify(
 			}
 		}()
 
-		// Drain any pending live events from subCh before returning.
+		// Drain any pending live events from subCh before returning. Cancelling
+		// pumpCtx first tears down the subscription (Watcher.Run does not), so
+		// the relay goroutine finishes and subCh closes — without this the range
+		// below would block forever on an open subscription.
 		drainSub := func() {
+			cancelPump()
 			for range subCh {
 				// discard
 			}

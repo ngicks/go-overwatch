@@ -45,11 +45,16 @@ func (w *walker) buildResumeStack(root string) []string {
 	// filepath.Rel fails only when root and cursorDir are on different volumes
 	// (impossible on Linux since both are absolute paths on the same filesystem).
 	rel, err := filepath.Rel(root, cursorDir)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		// Cursor root mismatch or cursor IS root — start fresh from root.
+	if err != nil || strings.HasPrefix(rel, "..") {
+		// Cursor path is outside root (or Rel failed) — start fresh from root.
 		w.resumeSubdirsPreloaded = false
 		return []string{root}
 	}
+	// rel == "." means the cursor dir IS the root. spineComps is then empty and
+	// the logic below treats root as the cursor dir: it preloads root's subdirs
+	// from offset 0 and resumes root from the stored cookie. Falling back to a
+	// fresh scan here would drop every root subdir that sorted before the cookie
+	// (their subtrees would never be descended).
 
 	// spineComps is the sequence of directory-name components from root down to
 	// cursorDir.  E.g. root="/r", cursorDir="/r/a/b/c" → ["a","b","c"].

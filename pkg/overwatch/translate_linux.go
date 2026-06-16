@@ -32,7 +32,7 @@ import (
 // [fanotify.ErrStaleHandle]. The caller accumulates this into w.staleCount.
 func translateFanotifyEvent(
 	raw fanotify.Event,
-	r *fanotify.Resolver,
+	r pathResolver,
 	enabledKinds map[EventKind]bool,
 ) (items []Item, stale int) {
 	if raw.Overflow {
@@ -116,7 +116,7 @@ var maskKindTable = []struct {
 // up the directory handle and joining the entry name. Returns ("", true) when
 // the handle is stale (directory gone). Returns ("", false) for a zero-value
 // DirEntry (no handle available).
-func resolveEntry(entry fanotify.DirEntry, r *fanotify.Resolver) (path string, stale bool) {
+func resolveEntry(entry fanotify.DirEntry, r pathResolver) (path string, stale bool) {
 	if entry.Dir.Bytes == nil {
 		return "", false
 	}
