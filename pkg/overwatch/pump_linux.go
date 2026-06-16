@@ -3,17 +3,23 @@
 package overwatch
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sys/unix"
 
+	"github.com/ngicks/go-common/contextkey"
 	"github.com/ngicks/go-overwatch/internal/fanotify"
 )
 
@@ -30,8 +36,11 @@ import (
 //     started.
 //  5. Pump events: one errgroup goroutine per Listener, running until ctx done.
 //
-// Run returns ctx.Err() on clean cancellation, or the first fatal error from
-// any pump goroutine.
+// Run returns ctx.Err() on clean cancellation, the first fatal error from any
+// pump goroutine, or an error if not a single configured root could be marked
+// (so a misconfigured watch fails loudly instead of blocking forever silently).
+// Per-root setup failures and child filesystems mounted under a root are logged
+// via the slog logger carried on ctx.
 func (w *Watcher) Run(ctx context.Context) error {
 	// 1. Probe kernel support using the first configured root (or "/" fallback).
 	probeRoot := "/"
@@ -66,6 +75,49 @@ func (w *Watcher) Run(ctx context.Context) error {
 		}
 	}
 	w.rootStatusStore.Store(&rootStatuses)
+
+	// 3b. Surface setup problems. buildFsStates / MarkFilesystem only recorded
+	// them into rootStatuses (visible via Status()), so a watch that marked
+	// nothing was indistinguishable from a watch that is merely idle. Log each
+	// failed root, and fail loudly if not a single root could be marked —
+	// otherwise Run would block forever delivering no events.
+	logger := contextkey.ValueSlogLoggerDefault(ctx)
+	marked := 0
+	for i := range rootStatuses {
+		rs := &rootStatuses[i]
+		if rs.Marked {
+			marked++
+		}
+		if rs.Error != "" {
+			logger.WarnContext(ctx, "overwatch: watch root is not active",
+				"root", rs.Root, "fsType", rs.FsType, "error", rs.Error)
+		}
+	}
+	if marked == 0 {
+		return fmt.Errorf(
+			"overwatch.Run: no watch root could be marked (configured %d); "+
+				"see per-root errors via Status() or the warnings above",
+			len(w.cfg.Watch),
+		)
+	}
+
+	// 3c. Warn about child filesystems mounted under a watched root (e.g. nested
+	// ZFS datasets, a very common TrueNAS layout). FAN_MARK_FILESYSTEM covers
+	// only the root's own filesystem (superblock), so activity inside a child
+	// mount is silently invisible. Each child must be added as its own root.
+	for _, wr := range w.cfg.Watch {
+		for _, child := range nestedMountsUnder(wr.Root) {
+			logger.WarnContext(
+				ctx,
+				"overwatch: a child filesystem is mounted under the watch root and "+
+					"will NOT be watched; add it as its own watch root",
+				"root",
+				wr.Root,
+				"child",
+				child,
+			)
+		}
+	}
 
 	// 4. Publish GapStreamStart before the first real event.
 	w.bc.Publish(NewGapItem(GapMarker{
@@ -231,6 +283,62 @@ func (w *Watcher) pumpFsid(ctx context.Context, fss *fsState) error {
 		}
 	}
 	return nil
+}
+
+// nestedMountsUnder returns the mount points of filesystems mounted strictly
+// under root (i.e. child mounts such as nested ZFS datasets). These are NOT
+// covered by a FAN_MARK_FILESYSTEM mark on root, since each is its own
+// superblock. Returns nil on any error reading mountinfo (best-effort warning).
+func nestedMountsUnder(root string) []string {
+	f, err := os.Open("/proc/self/mountinfo")
+	if err != nil {
+		return nil
+	}
+	defer f.Close() //nolint:errcheck
+	return parseNestedMounts(f, root)
+}
+
+// parseNestedMounts extracts, from mountinfo-formatted content, the mount points
+// that sit strictly under root. Split out from nestedMountsUnder so it can be
+// tested without /proc.
+func parseNestedMounts(r io.Reader, root string) []string {
+	prefix := filepath.Clean(root) + "/"
+	seen := make(map[string]struct{})
+	var children []string
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		// mountinfo: field 5 (1-based) is the mount point, octal-escaped.
+		fields := strings.Fields(sc.Text())
+		if len(fields) < 5 {
+			continue
+		}
+		mp := unescapeMountField(fields[4])
+		if !strings.HasPrefix(mp, prefix) {
+			continue
+		}
+		if _, ok := seen[mp]; ok {
+			continue
+		}
+		seen[mp] = struct{}{}
+		children = append(children, mp)
+	}
+	if sc.Err() != nil {
+		// Best-effort warning: return whatever we parsed before the read error.
+		return children
+	}
+	sort.Strings(children)
+	return children
+}
+
+// unescapeMountField decodes the octal escapes the kernel uses for mountinfo
+// path fields (space, tab, newline, backslash).
+func unescapeMountField(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	return strings.NewReplacer(
+		`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`,
+	).Replace(s)
 }
 
 // matchesAnyFilter returns true when absPath passes at least one of the

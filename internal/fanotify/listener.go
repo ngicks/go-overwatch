@@ -9,6 +9,7 @@ import (
 	"iter"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -26,6 +27,10 @@ type Listener struct {
 
 	closeOnce sync.Once
 	closeErr  error
+
+	// closing is set by Close before it trips the read deadline, so the Events
+	// loop can tell a real shutdown apart from the periodic poll-deadline.
+	closing atomic.Bool
 }
 
 // New creates a fanotify listener with the flags required for FID-mode
@@ -75,6 +80,9 @@ func (l *Listener) MarkFilesystem(path string, mask uint64) error {
 // idempotent (subsequent calls return the same error as the first).
 func (l *Listener) Close() error {
 	l.closeOnce.Do(func() {
+		// Mark closing first so the Events loop treats the unblocked read as a
+		// shutdown rather than a periodic poll-deadline.
+		l.closing.Store(true)
 		// Setting a past deadline causes any blocked read to unblock immediately
 		// with ErrDeadlineExceeded, which Events interprets as a clean shutdown.
 		_ = l.file.SetReadDeadline(time.Unix(0, 1))
@@ -111,8 +119,14 @@ func (l *Listener) Events(ctx context.Context) iter.Seq2[Event, error] {
 			n, err := l.file.Read(buf)
 			if err != nil {
 				if isDeadlineErr(err) {
-					// Either ctx expired or Close was called; both are clean exits.
-					return
+					// A deadline fired. When ctx has no deadline this is just the
+					// periodic poll-deadline (see setDeadlineForCtx) and we must
+					// keep reading. Only a cancelled ctx or a Close() is a real
+					// shutdown; otherwise loop back and read again.
+					if ctx.Err() != nil || l.closing.Load() {
+						return
+					}
+					continue
 				}
 				if errors.Is(err, syscall.EINTR) {
 					continue
