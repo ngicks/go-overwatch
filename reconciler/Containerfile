@@ -1,0 +1,20 @@
+# Build the overwatch-reconciler binary.
+#
+# Mono-repo note: the reconciler module depends on ../overwatch via a `replace`
+# directive, so the build context must be the repository root (which contains
+# both overwatch/ and reconciler/), not the reconciler/ directory:
+#
+#   podman build -t localhost/overwatch-reconciler:latest -f reconciler/Containerfile .
+#
+FROM golang:1.26 AS build
+ENV GOWORK=off
+WORKDIR /src
+# Both modules are needed: reconciler/go.mod has `replace ... => ../overwatch`.
+COPY overwatch/ overwatch/
+COPY reconciler/ reconciler/
+WORKDIR /src/reconciler
+RUN CGO_ENABLED=0 go build -trimpath -o /out/overwatch-reconciler ./cmd/overwatch-reconciler
+
+FROM gcr.io/distroless/static-debian12
+COPY --from=build /out/overwatch-reconciler /usr/local/bin/overwatch-reconciler
+ENTRYPOINT ["/usr/local/bin/overwatch-reconciler"]

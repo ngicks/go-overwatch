@@ -1,0 +1,15 @@
+[Unit]
+Description=Build the overwatch-reconciler image
+
+[Build]
+ImageTag=localhost/overwatch-reconciler:latest
+# File is resolved relative to SetWorkingDirectory, which must point at a
+# checkout of the go-overwatch repo (it contains both overwatch/ and
+# reconciler/, required by the module's `replace` directive). Adjust the path,
+# or replace this whole .build unit with a pre-built/pushed image reference in
+# overwatch-reconciler.container.
+SetWorkingDirectory=/opt/src/go-overwatch
+File=reconciler/Containerfile
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,9 @@
+[Unit]
+Description=overwatch reconciler PostgreSQL data
+
+[Volume]
+# Named volume for the PostgreSQL data directory. Referenced as
+# `Volume=overwatch-postgres.volume:/var/lib/postgresql/data:Z`.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,35 @@
+[Unit]
+Description=overwatch reconciler (filesystem state store)
+Documentation=https://github.com/ngicks/go-overwatch
+# The daemon runs on the host (it needs CAP_SYS_ADMIN + fanotify); only the
+# reconciler and its DB are containerized. Order after both.
+Requires=overwatch-postgres.service
+After=overwatch-postgres.service overwatch.service
+
+[Container]
+ContainerName=overwatch-reconciler
+# Resolves to the localhost/overwatch-reconciler:latest tag built by the
+# companion .build unit. Swap for a registry reference if you pre-build.
+Image=overwatch-reconciler.build
+Network=overwatch.network
+
+# Bind-mount the daemon's per-instance socket dir from the host, read-only.
+# `z` shares the SELinux relabel (do NOT use `Z` — private relabel would break
+# the host daemon's access to its own socket).
+Volume=/run/overwatch/default:/run/overwatch/default:ro,z
+
+# Full DSN from a podman secret (see quadlet.md), e.g.
+#   postgres://overwatch:PW@overwatch-postgres:5432/overwatch?sslmode=disable
+Secret=overwatch-reconciler-dsn,type=env,target=OVERWATCH_RECONCILER_POSTGRES_DSN
+
+# Appended to the image entrypoint (the binary): `overwatch-reconciler run ...`.
+Exec=run --instance default
+
+[Service]
+# Retry until the daemon socket and DB are reachable; the reconciler re-scans on
+# STREAM_START, so restarts are safe.
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

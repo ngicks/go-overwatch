@@ -1,0 +1,10 @@
+[Unit]
+Description=overwatch reconciler internal network
+
+[Network]
+# Private bridge isolating reconciler<->PostgreSQL traffic. Containers on this
+# network resolve each other by container name (see overwatch-postgres.container
+# ContainerName). Referenced as `Network=overwatch.network` by the containers.
+
+[Install]
+WantedBy=multi-user.target

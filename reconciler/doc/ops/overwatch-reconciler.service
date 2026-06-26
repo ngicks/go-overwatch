@@ -1,0 +1,45 @@
+[Unit]
+Description=overwatch reconciler (filesystem state store)
+Documentation=https://github.com/ngicks/go-overwatch
+# Consumes the daemon's gRPC socket and writes derived state to PostgreSQL.
+# Requires= ties lifecycle to the daemon; After= also orders DB / network.
+Requires=overwatch.service
+After=overwatch.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=overwatch-reconciler
+Group=overwatch-reconciler
+# The daemon's socket dir /run/overwatch/<instance>/ is mode 0750, group
+# `overwatch`; joining that group grants the reconciler read access to it.
+SupplementaryGroups=overwatch
+
+# The PostgreSQL DSN carries a password, so keep it out of the unit and out of a
+# world-readable config file. /etc/overwatch-reconciler/env should be mode 0600
+# and contain:  OVERWATCH_RECONCILER_POSTGRES_DSN=postgres://...
+# The leading '-' makes the file optional (e.g. when the DSN lives in config).
+EnvironmentFile=-/etc/overwatch-reconciler/env
+ExecStart=/usr/local/bin/overwatch-reconciler run --config /etc/overwatch-reconciler/config.json
+
+# On any failure (including the daemon being briefly unavailable, or the DB not
+# yet up) restart and reconcile. The reconciler re-scans on STREAM_START, so a
+# restart is always safe — that is its entire job.
+Restart=on-failure
+RestartSec=5s
+
+# This is a plain consumer: no elevated capabilities.
+CapabilityBoundingSet=
+AmbientCapabilities=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+ProtectControlGroups=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+# AF_UNIX for the daemon socket; AF_INET/AF_INET6 for PostgreSQL.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

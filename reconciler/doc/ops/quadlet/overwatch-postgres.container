@@ -1,0 +1,28 @@
+[Unit]
+Description=PostgreSQL state store for overwatch reconciler
+
+[Container]
+ContainerName=overwatch-postgres
+Image=docker.io/library/postgres:17-alpine
+Network=overwatch.network
+Volume=overwatch-postgres.volume:/var/lib/postgresql/data:Z
+
+Environment=POSTGRES_USER=overwatch
+Environment=POSTGRES_DB=overwatch
+# Password from a podman secret (see quadlet.md), never inline.
+Secret=overwatch-pg-password,type=env,target=POSTGRES_PASSWORD
+
+# Readiness probe; the reconciler simply retries (Restart=on-failure) until the
+# DB accepts connections, but a healthcheck makes `systemctl status` truthful.
+HealthCmd=pg_isready -U overwatch -d overwatch
+HealthStartPeriod=10s
+HealthInterval=10s
+HealthTimeout=5s
+HealthRetries=5
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
